@@ -1,0 +1,860 @@
+---
+title: "Digital Payments and Economic Activity in India"
+subtitle: "UPI Activity and Manufacturing — Updated IIP Analysis"
+author: "Sree Varun Kumar"
+date: today
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    code-fold: true
+    number-sections: true
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+# 1. Packages
+
+This QMD uses explicit namespaces such as `dplyr::select()` throughout the workflow. This avoids the earlier `unused argument` error caused by a masked `select()` function.
+
+```{r}
+required <- c(
+  "readxl","readr","dplyr","tidyr","lubridate","janitor",
+  "ggplot2","knitr","tseries","vars","urca","strucchange",
+  "lmtest","sandwich","forecast","openxlsx"
+)
+
+missing <- required[!vapply(required, requireNamespace, logical(1), quietly = TRUE)]
+
+if (length(missing) > 0) {
+  install.packages(missing, repos = "https://cloud.r-project.org")
+}
+
+library(readxl)
+library(readr)
+library(dplyr)
+library(tidyr)
+library(lubridate)
+library(janitor)
+library(ggplot2)
+library(knitr)
+library(tseries)
+library(vars)
+library(urca)
+library(strucchange)
+library(lmtest)
+library(sandwich)
+library(forecast)
+library(openxlsx)
+
+options(scipen = 999)
+```
+
+# 2. File paths
+
+Use the two files supplied for the project. R on Windows accepts forward slashes, so the paths are written this way to avoid escape-character problems.
+
+```{r}
+master_path <- "C:/Users/asus/Downloads/Digital_Payments_Economic_Activity_Master_Data_Updated_IIP (1).xlsx"
+iip_path <- "C:/Users/asus/Downloads/iip_manf_sec_mth_rn.csv"
+
+```
+
+# 3. Read UPI master data
+
+```{r}
+upi <- readxl::read_excel(
+  master_path,
+  sheet = "Master_Monthly"
+) |>
+  janitor::clean_names() |>
+  dplyr::mutate(
+    date = as.Date(date)
+  ) |>
+  dplyr::arrange(date)
+
+cat("UPI rows:", nrow(upi), "\n")
+cat("UPI columns:", ncol(upi), "\n")
+```
+
+# 4. Read the new IIP file
+
+The manufacturing aggregate is selected using:
+
+- `base_per == "BY_2011_12"`
+- `inds_prod_class_rn == "MNF_MNF"`
+
+```{r}
+iip_raw <- readr::read_csv(
+  iip_path,
+  show_col_types = FALSE
+) |>
+  janitor::clean_names()
+
+iip_manf <- iip_raw |>
+  dplyr::filter(
+    base_per == "BY_2011_12",
+    inds_prod_class_rn == "MNF_MNF"
+  ) |>
+  dplyr::mutate(
+    date = lubridate::floor_date(
+      as.Date(time_period),
+      unit = "month"
+    ),
+    iip_manufacturing = as.numeric(obs_value)
+  ) |>
+  dplyr::select(
+    date,
+    iip_manufacturing,
+    iip_base = base_per,
+    iip_weight = base_weight,
+    iip_dataflow = dataflow
+  ) |>
+  dplyr::distinct(date, .keep_all = TRUE) |>
+  dplyr::arrange(date)
+
+knitr::kable(
+  head(iip_manf, 10),
+  digits = 3,
+  caption = "Manufacturing IIP Series"
+)
+```
+
+# 5. Build the corrected master dataset
+
+```{r}
+master_updated <- upi |>
+  dplyr::select(
+    -dplyr::any_of(
+      c(
+        "iip_manufacturing",
+        "iip_manufacturing_growth",
+        "iip_manufacturing_yoy_pct",
+        "base_per",
+        "base_weight",
+        "dataflow"
+      )
+    )
+  ) |>
+  dplyr::mutate(
+    date = lubridate::floor_date(date, "month")
+  ) |>
+  dplyr::left_join(
+    iip_manf,
+    by = "date"
+  ) |>
+  dplyr::arrange(date)
+```
+
+# 6. Calculate the analysis variables
+
+The growth rate is calculated as:
+
+\[
+100[\ln(X_t)-\ln(X_{t-1})]
+\]
+
+This is approximately the monthly percentage change.
+
+```{r}
+master_updated <- master_updated |>
+  dplyr::mutate(
+
+    iip_manufacturing_growth =
+      100 * (
+        log(iip_manufacturing) -
+        dplyr::lag(log(iip_manufacturing))
+      ),
+
+    iip_manufacturing_yoy_pct =
+      100 * (
+        log(iip_manufacturing) -
+        dplyr::lag(log(iip_manufacturing), 12)
+      ),
+
+    upi_volume_growth_pct =
+      dplyr::if_else(
+        upi_volume_mn > 0 &
+          dplyr::lag(upi_volume_mn) > 0,
+        100 * (
+          log(upi_volume_mn) -
+          dplyr::lag(log(upi_volume_mn))
+        ),
+        NA_real_
+      ),
+
+    upi_value_growth_pct =
+      dplyr::if_else(
+        upi_value_cr > 0 &
+          dplyr::lag(upi_value_cr) > 0,
+        100 * (
+          log(upi_value_cr) -
+          dplyr::lag(log(upi_value_cr))
+        ),
+        NA_real_
+      )
+  )
+```
+
+# 7. Coverage and data-quality checks
+
+```{r}
+coverage <- master_updated |>
+  dplyr::summarise(
+    start_date = min(date, na.rm = TRUE),
+    end_date = max(date, na.rm = TRUE),
+    total_rows = dplyr::n(),
+    iip_start = min(date[!is.na(iip_manufacturing)], na.rm = TRUE),
+    iip_end = max(date[!is.na(iip_manufacturing)], na.rm = TRUE),
+    iip_rows = sum(!is.na(iip_manufacturing))
+  )
+
+knitr::kable(
+  coverage,
+  caption = "Updated Sample Coverage"
+)
+```
+
+```{r}
+missing_table <- master_updated |>
+  dplyr::summarise(
+    dplyr::across(
+      c(
+        upi_volume_mn,
+        upi_value_cr,
+        iip_manufacturing,
+        upi_volume_growth_pct,
+        upi_value_growth_pct,
+        iip_manufacturing_growth
+      ),
+      ~ sum(is.na(.x))
+    )
+  ) |>
+  tidyr::pivot_longer(
+    dplyr::everything(),
+    names_to = "variable",
+    values_to = "missing"
+  )
+
+knitr::kable(
+  missing_table,
+  caption = "Missing-Value Check"
+)
+```
+
+# 8. Descriptive statistics
+
+```{r}
+descriptive_stats <- master_updated |>
+  dplyr::select(
+    upi_volume_mn,
+    upi_value_cr,
+    iip_manufacturing,
+    upi_volume_growth_pct,
+    upi_value_growth_pct,
+    iip_manufacturing_growth
+  ) |>
+  dplyr::summarise(
+    dplyr::across(
+      dplyr::everything(),
+      list(
+        mean = ~ mean(.x, na.rm = TRUE),
+        sd = ~ sd(.x, na.rm = TRUE),
+        min = ~ min(.x, na.rm = TRUE),
+        max = ~ max(.x, na.rm = TRUE)
+      )
+    )
+  ) |>
+  tidyr::pivot_longer(
+    dplyr::everything(),
+    names_to = "statistic",
+    values_to = "value"
+  )
+
+knitr::kable(
+  descriptive_stats,
+  digits = 3,
+  caption = "Descriptive Statistics"
+)
+```
+
+# 9. Graphs
+
+## 9.1 UPI volume
+
+```{r}
+ggplot2::ggplot(
+  master_updated,
+  ggplot2::aes(date, upi_volume_mn)
+) +
+  ggplot2::geom_line(linewidth = 0.8, na.rm = TRUE) +
+  ggplot2::labs(
+    title = "UPI Transaction Volume",
+    x = "Date",
+    y = "Million transactions"
+  ) +
+  ggplot2::theme_minimal()
+```
+
+## 9.2 UPI value
+
+```{r}
+ggplot2::ggplot(
+  master_updated,
+  ggplot2::aes(date, upi_value_cr)
+) +
+  ggplot2::geom_line(linewidth = 0.8, na.rm = TRUE) +
+  ggplot2::labs(
+    title = "UPI Transaction Value",
+    x = "Date",
+    y = "₹ crore"
+  ) +
+  ggplot2::theme_minimal()
+```
+
+## 9.3 Manufacturing IIP
+
+```{r}
+ggplot2::ggplot(
+  master_updated,
+  ggplot2::aes(date, iip_manufacturing)
+) +
+  ggplot2::geom_line(linewidth = 0.8, na.rm = TRUE) +
+  ggplot2::labs(
+    title = "Manufacturing IIP — Base 2011–12",
+    x = "Date",
+    y = "IIP index"
+  ) +
+  ggplot2::theme_minimal()
+```
+
+## 9.4 Growth comparison
+
+```{r}
+growth_long <- master_updated |>
+  dplyr::select(
+    date,
+    upi_volume_growth_pct,
+    upi_value_growth_pct,
+    iip_manufacturing_growth
+  ) |>
+  tidyr::pivot_longer(
+    -date,
+    names_to = "series",
+    values_to = "growth"
+  )
+
+ggplot2::ggplot(
+  growth_long,
+  ggplot2::aes(date, growth)
+) +
+  ggplot2::geom_line(linewidth = 0.6, na.rm = TRUE) +
+  ggplot2::facet_wrap(~ series, scales = "free_y") +
+  ggplot2::labs(
+    title = "Monthly Growth Rates",
+    x = "Date",
+    y = "Growth (%)"
+  ) +
+  ggplot2::theme_minimal()
+```
+
+# 10. Build the VAR datasets
+
+## Volume model
+
+```{r}
+var_volume <- master_updated |>
+  dplyr::select(
+    date,
+    upi_volume_growth_pct,
+    iip_manufacturing_growth
+  ) |>
+  dplyr::filter(
+    is.finite(upi_volume_growth_pct),
+    is.finite(iip_manufacturing_growth)
+  ) |>
+  dplyr::arrange(date)
+
+knitr::kable(
+  head(var_volume),
+  digits = 3,
+  caption = "Volume VAR Dataset"
+)
+```
+
+## Value model
+
+```{r}
+var_value <- master_updated |>
+  dplyr::select(
+    date,
+    upi_value_growth_pct,
+    iip_manufacturing_growth
+  ) |>
+  dplyr::filter(
+    is.finite(upi_value_growth_pct),
+    is.finite(iip_manufacturing_growth)
+  ) |>
+  dplyr::arrange(date)
+
+knitr::kable(
+  head(var_value),
+  digits = 3,
+  caption = "Value VAR Dataset"
+)
+```
+
+# 11. Stationarity tests
+
+## ADF
+
+```{r}
+run_adf <- function(x, variable, model) {
+  z <- tseries::adf.test(na.omit(x))
+  data.frame(
+    model = model,
+    variable = variable,
+    statistic = as.numeric(z$statistic),
+    p_value = z$p.value
+  )
+}
+
+adf_results <- dplyr::bind_rows(
+  run_adf(
+    var_volume$upi_volume_growth_pct,
+    "UPI Volume Growth",
+    "Volume"
+  ),
+  run_adf(
+    var_volume$iip_manufacturing_growth,
+    "Manufacturing Growth",
+    "Volume"
+  ),
+  run_adf(
+    var_value$upi_value_growth_pct,
+    "UPI Value Growth",
+    "Value"
+  ),
+  run_adf(
+    var_value$iip_manufacturing_growth,
+    "Manufacturing Growth",
+    "Value"
+  )
+)
+
+knitr::kable(
+  adf_results,
+  digits = 4,
+  caption = "ADF Tests"
+)
+```
+
+## KPSS
+
+```{r}
+run_kpss <- function(x, variable, model) {
+  z <- tseries::kpss.test(na.omit(x))
+  data.frame(
+    model = model,
+    variable = variable,
+    statistic = as.numeric(z$statistic),
+    p_value = z$p.value
+  )
+}
+
+kpss_results <- dplyr::bind_rows(
+  run_kpss(
+    var_volume$upi_volume_growth_pct,
+    "UPI Volume Growth",
+    "Volume"
+  ),
+  run_kpss(
+    var_volume$iip_manufacturing_growth,
+    "Manufacturing Growth",
+    "Volume"
+  ),
+  run_kpss(
+    var_value$upi_value_growth_pct,
+    "UPI Value Growth",
+    "Value"
+  ),
+  run_kpss(
+    var_value$iip_manufacturing_growth,
+    "Manufacturing Growth",
+    "Value"
+  )
+)
+
+knitr::kable(
+  kpss_results,
+  digits = 4,
+  caption = "KPSS Tests"
+)
+```
+
+## Phillips–Perron
+
+```{r}
+run_pp <- function(x, variable, model) {
+  z <- tseries::pp.test(na.omit(x))
+  data.frame(
+    model = model,
+    variable = variable,
+    statistic = as.numeric(z$statistic),
+    p_value = z$p.value
+  )
+}
+
+pp_results <- dplyr::bind_rows(
+  run_pp(
+    var_volume$upi_volume_growth_pct,
+    "UPI Volume Growth",
+    "Volume"
+  ),
+  run_pp(
+    var_volume$iip_manufacturing_growth,
+    "Manufacturing Growth",
+    "Volume"
+  ),
+  run_pp(
+    var_value$upi_value_growth_pct,
+    "UPI Value Growth",
+    "Value"
+  ),
+  run_pp(
+    var_value$iip_manufacturing_growth,
+    "Manufacturing Growth",
+    "Value"
+  )
+)
+
+knitr::kable(
+  pp_results,
+  digits = 4,
+  caption = "Phillips–Perron Tests"
+)
+```
+
+# 12. VAR lag selection
+
+```{r}
+lag_volume <- vars::VARselect(
+  var_volume |>
+    dplyr::select(
+      upi_volume_growth_pct,
+      iip_manufacturing_growth
+    ),
+  lag.max = 12,
+  type = "const"
+)
+
+lag_value <- vars::VARselect(
+  var_value |>
+    dplyr::select(
+      upi_value_growth_pct,
+      iip_manufacturing_growth
+    ),
+  lag.max = 12,
+  type = "const"
+)
+
+knitr::kable(
+  data.frame(
+    criterion = names(lag_volume$selection),
+    selected_lag = as.integer(lag_volume$selection)
+  ),
+  caption = "Lag Selection — Volume Model"
+)
+
+knitr::kable(
+  data.frame(
+    criterion = names(lag_value$selection),
+    selected_lag = as.integer(lag_value$selection)
+  ),
+  caption = "Lag Selection — Value Model"
+)
+```
+
+# 13. Estimate the VAR
+
+For the main model, the **Schwarz/Bayesian Information Criterion (SC/BIC)** lag is used because it is more conservative and helps avoid over-parameterising a relatively small bivariate monthly system.
+
+```{r}
+p_volume <- as.integer(lag_volume$selection["SC(n)"])
+p_value <- as.integer(lag_value$selection["SC(n)"])
+
+if (is.na(p_volume) || p_volume < 1) p_volume <- 1
+if (is.na(p_value) || p_value < 1) p_value <- 1
+
+var_volume_model <- vars::VAR(
+  var_volume |>
+    dplyr::select(
+      upi_volume_growth_pct,
+      iip_manufacturing_growth
+    ),
+  p = p_volume,
+  type = "const"
+)
+
+var_value_model <- vars::VAR(
+  var_value |>
+    dplyr::select(
+      upi_value_growth_pct,
+      iip_manufacturing_growth
+    ),
+  p = p_value,
+  type = "const"
+)
+
+summary(var_volume_model)
+summary(var_value_model)
+```
+
+# 14. Stability diagnostics
+
+```{r}
+volume_roots <- vars::roots(var_volume_model)
+value_roots <- vars::roots(var_value_model)
+
+knitr::kable(
+  data.frame(root = volume_roots),
+  digits = 4,
+  caption = "VAR Roots — Volume Model"
+)
+
+knitr::kable(
+  data.frame(root = value_roots),
+  digits = 4,
+  caption = "VAR Roots — Value Model"
+)
+```
+
+# 15. Serial-correlation diagnostics
+
+```{r}
+serial_volume <- vars::serial.test(
+  var_volume_model,
+  lags.pt = 12,
+  type = "PT.asymptotic"
+)
+
+serial_value <- vars::serial.test(
+  var_value_model,
+  lags.pt = 12,
+  type = "PT.asymptotic"
+)
+
+serial_volume
+serial_value
+```
+
+# 16. Normality diagnostics
+
+```{r}
+normality_volume <- vars::normality.test(
+  var_volume_model,
+  multivariate.only = TRUE
+)
+
+normality_value <- vars::normality.test(
+  var_value_model,
+  multivariate.only = TRUE
+)
+
+normality_volume
+normality_value
+```
+
+# 17. Granger causality
+
+Granger causality is interpreted as **incremental predictive information**, not proof of structural causality.
+
+## Volume
+
+```{r}
+g_vol_upi_to_iip <- vars::causality(
+  var_volume_model,
+  cause = "upi_volume_growth_pct"
+)
+
+g_vol_iip_to_upi <- vars::causality(
+  var_volume_model,
+  cause = "iip_manufacturing_growth"
+)
+
+g_vol_upi_to_iip$Granger
+g_vol_iip_to_upi$Granger
+```
+
+## Value
+
+```{r}
+g_val_upi_to_iip <- vars::causality(
+  var_value_model,
+  cause = "upi_value_growth_pct"
+)
+
+g_val_iip_to_upi <- vars::causality(
+  var_value_model,
+  cause = "iip_manufacturing_growth"
+)
+
+g_val_upi_to_iip$Granger
+g_val_iip_to_upi$Granger
+```
+
+# 18. Impulse Response Functions
+
+## UPI volume shock → manufacturing
+
+```{r}
+irf_volume <- vars::irf(
+  var_volume_model,
+  impulse = "upi_volume_growth_pct",
+  response = "iip_manufacturing_growth",
+  n.ahead = 12,
+  boot = TRUE,
+  runs = 1000,
+  ci = 0.95
+)
+
+plot(
+  irf_volume,
+  main = "Manufacturing Response to a UPI Volume Shock"
+)
+```
+
+## UPI value shock → manufacturing
+
+```{r}
+irf_value <- vars::irf(
+  var_value_model,
+  impulse = "upi_value_growth_pct",
+  response = "iip_manufacturing_growth",
+  n.ahead = 12,
+  boot = TRUE,
+  runs = 1000,
+  ci = 0.95
+)
+
+plot(
+  irf_value,
+  main = "Manufacturing Response to a UPI Value Shock"
+)
+```
+
+# 19. Forecast Error Variance Decomposition
+
+```{r}
+fevd_volume <- vars::fevd(
+  var_volume_model,
+  n.ahead = 12
+)
+
+fevd_value <- vars::fevd(
+  var_value_model,
+  n.ahead = 12
+)
+
+plot(
+  fevd_volume,
+  main = "FEVD — UPI Volume and Manufacturing"
+)
+
+plot(
+  fevd_value,
+  main = "FEVD — UPI Value and Manufacturing"
+)
+```
+
+# 20. Structural break analysis
+
+The following is an exploratory break analysis for the manufacturing-growth series. The exact break dates should be reported only if the break model indicates meaningful evidence.
+
+```{r}
+break_model <- strucchange::breakpoints(
+  iip_manufacturing_growth ~ 1,
+  data = var_value
+)
+
+summary(break_model)
+
+plot(
+  break_model,
+  main = "Structural Break Analysis — Manufacturing Growth"
+)
+
+break_dates <- strucchange::breakdates(break_model)
+
+break_dates
+```
+
+# 21. Correlation
+
+```{r}
+correlation_results <- data.frame(
+  relationship = c(
+    "UPI Volume Growth vs Manufacturing Growth",
+    "UPI Value Growth vs Manufacturing Growth"
+  ),
+  correlation = c(
+    cor(
+      var_volume$upi_volume_growth_pct,
+      var_volume$iip_manufacturing_growth,
+      use = "complete.obs"
+    ),
+    cor(
+      var_value$upi_value_growth_pct,
+      var_value$iip_manufacturing_growth,
+      use = "complete.obs"
+    )
+  )
+)
+
+knitr::kable(
+  correlation_results,
+  digits = 4,
+  caption = "Growth-Rate Correlations"
+)
+```
+
+# 22. Save the corrected master dataset
+
+```{r}
+final_master_path <- file.path(
+  dirname(master_path),
+  "Digital_Payments_Economic_Activity_Master_Data_FINAL.xlsx"
+)
+
+openxlsx::write.xlsx(
+  master_updated,
+  final_master_path,
+  overwrite = TRUE
+)
+
+cat(
+  "\nFinal master dataset saved to:\n",
+  final_master_path
+)
+```
+
+# 23. Final interpretation rules
+
+Use the actual numerical output from the rendered QMD.
+
+- ADF/PP: rejection of the unit-root null supports stationarity.
+- KPSS: failure to reject the stationarity null supports stationarity.
+- VAR: each variable is explained by its own lags and the lags of the other variable.
+- Granger: significant p-value means lagged information improves prediction; it does not establish structural causality.
+- IRF: examine direction, magnitude, persistence and confidence interval.
+- FEVD: examine how much of manufacturing forecast-error variance is associated with UPI shocks over the forecast horizon.
+- Structural breaks: report only statistically supported break evidence.
+- Compare **UPI volume** and **UPI value** because transaction count and transaction monetary value measure different dimensions of digital-payment activity.
+
+# 24. Final research conclusion template
+
+After rendering, complete the conclusion using the actual results:
+
+> The study examines whether digital-payment activity contains leading information about manufacturing activity in India. Using monthly UPI transaction volume, UPI transaction value and Manufacturing IIP, the analysis applies stationarity tests, VAR modelling, Granger causality, impulse response functions, forecast error variance decomposition and structural-break analysis. The evidence should be interpreted as dynamic predictive information rather than structural causality. A key contribution is the comparison between transaction volume and transaction value, which tests whether the monetary intensity of digital payments contains different information about manufacturing activity.
