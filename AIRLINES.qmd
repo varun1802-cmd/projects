@@ -1,0 +1,200 @@
+---
+title: "GROUP PRESENTATION(AIRLINES .CSV)"
+format: html
+editor: visual
+---
+
+```{r}
+df = read.csv("/Users/titlibhattacharya/Downloads/Airline_Passengers.csv",stringsAsFactors = FALSE)
+print(data)
+```
+```{r}
+summary(data)
+```
+```{r}
+library(forecast)
+library(dplyr)
+library(ggplot2)
+library(lubridate)
+```
+
+```{r}
+df$Date <- as.Date(df$Date)
+df <- df[order(df$Date), ]
+
+```
+
+```{r}
+y <- ts(df$Passengers_Millions,
+        start = c(year(min(df$Date)), month(min(df$Date))),
+        frequency = 12)
+
+```
+
+# Train/test/split
+```{r}
+h <- 12
+n <- length(y)
+train <- window(y, end = time(y)[n - h])
+test  <- window(y, start = time(y)[n - h + 1])
+
+```
+
+# Accuracy helper
+```{r}
+acc_table <- function(actual, pred, name) {
+  mae  <- mean(abs(actual - pred))
+  rmse <- sqrt(mean((actual - pred)^2))
+  mape <- mean(abs((actual - pred) / actual)) * 100
+  data.frame(model = name, MAE = mae, RMSE = rmse, MAPE = mape)
+}
+
+results <- list()
+
+```
+
+# Seasonal Naive
+```{r}
+fit_snaive <- snaive(train, h = h)
+results[["Seasonal Naive"]] <- acc_table(test, fit_snaive$mean, "Seasonal Naive (benchmark)")
+
+```
+
+# Holt -Winters Additive
+```{r}
+fit_hw_add <- HoltWinters(train, seasonal = "additive")
+pred_hw_add <- forecast(fit_hw_add, h = h)
+results[["HW Additive"]] <- acc_table(test, pred_hw_add$mean, "Holt-Winters Additive")
+
+```
+
+# Holt-Winters Multiplicative
+```{r}
+fit_hw_mul <- HoltWinters(train, seasonal = "multiplicative")
+pred_hw_mul <- forecast(fit_hw_mul, h = h)
+results[["HW Multiplicative"]] <- acc_table(test, pred_hw_mul$mean, "Holt-Winters Multiplicative")
+
+```
+
+# Holt-Winters Damped
+```{r}
+fit_hw_damp <- ets(train, model = "AAA", damped = TRUE)
+pred_hw_damp <- forecast(fit_hw_damp, h = h)
+results[["HW Damped"]] <- acc_table(test, pred_hw_damp$mean, "Holt-Winters Damped Additive")
+
+```
+
+# Linear Regression Trend
+```{r}
+train_df <- data.frame(
+  y = as.numeric(train),
+  t = seq_along(train),
+  month = factor(cycle(train))
+)
+lr_fit <- lm(y ~ t + month, data = train_df)
+
+test_df <- data.frame(
+  t = seq(length(train) + 1, length(train) + h),
+  month = factor(cycle(test), levels = levels(train_df$month))
+)
+pred_lr <- predict(lr_fit, newdata = test_df)
+results[["Linear Regression"]] <- acc_table(test, pred_lr, "Linear Regression (trend+seasonal dummies)")
+
+```
+
+# STL - Decomposition
+```{r}
+stl_fit <- stl(train, s.window = "periodic", robust = TRUE)
+trend_comp <- stl_fit$time.series[, "trend"]
+seasonal_comp <- stl_fit$time.series[, "seasonal"]
+
+trend_time <- seq_along(trend_comp)
+trend_lm <- lm(as.numeric(trend_comp) ~ trend_time)
+
+future_t <- seq(length(train) + 1, length(train) + h)
+trend_fc <- predict(trend_lm, newdata = data.frame(trend_time = future_t))
+
+```
+
+# Simple Exponential
+```{r}
+fit_ses <- ses(train, h = h)
+results[["SES"]] <- acc_table(test, fit_ses$mean, "Simple Exponential Smoothing")
+
+```
+
+# Combine & rank
+```{r}
+results_df <- do.call(rbind, results) %>% arrange(RMSE)
+print(results_df, row.names = FALSE)
+
+```
+
+# Best Model Errors
+```{r}
+best_pred <- pred_hw_mul$mean   # swap in whichever model wins on your data
+error_df <- data.frame(
+  Date = tail(df$Date, h),
+  Actual = as.numeric(test),
+  Forecast = as.numeric(best_pred)
+) %>%
+  mutate(AbsError = abs(Actual - Forecast),
+         PctError = (Actual - Forecast) / Actual * 100) %>%
+  arrange(desc(AbsError))
+print(head(error_df, 3))
+
+```
+# Actual v/s Forecast Plot
+```{r}
+plot_df <- data.frame(
+  Date = tail(df$Date, h),
+  Actual = as.numeric(test),
+  Forecast = as.numeric(best_pred)
+)
+ggplot(plot_df, aes(x = Date)) +
+  geom_line(aes(y = Actual, color = "Actual"), linewidth = 1) +
+  geom_point(aes(y = Actual, color = "Actual")) +
+  geom_line(aes(y = Forecast, color = "Forecast"), linetype = "dashed", linewidth = 1) +
+  geom_point(aes(y = Forecast, color = "Forecast"), shape = 4) +
+  scale_color_manual(values = c("Actual" = "#2b6cb0", "Forecast" = "#e53e3e")) +
+  labs(title = "Actual vs Forecast — Holt-Winters Multiplicative",
+       y = "Passengers (millions)", x = NULL, color = NULL) +
+  theme_minimal()
+
+```
+
+# Refit best model
+```{r}
+final_fit <- HoltWinters(y, seasonal = "multiplicative")
+final_fc <- forecast(final_fit, h = 12, level = 95)
+
+future_table <- data.frame(
+  Month = format(seq(max(df$Date) %m+% months(1), by = "month", length.out = 12), "%Y-%m"),
+  Forecast = round(as.numeric(final_fc$mean), 2),
+  Lower95 = round(as.numeric(final_fc$lower), 2),
+  Upper95 = round(as.numeric(final_fc$upper), 2)
+)
+
+
+```
+
+# Classify demand level using quantiles of the forecast
+
+```{r}
+q <- quantile(future_table$Forecast, probs = c(0.25, 0.5, 0.85))
+future_table$DemandLevel <- cut(
+  future_table$Forecast,
+  breaks = c(-Inf, q[1], q[2], q[3], Inf),
+  labels = c("Low", "Normal", "High", "Peak")
+)
+future_table$CapacityRecommendation <- ifelse(
+  future_table$DemandLevel %in% c("High", "Peak"),
+  "Add capacity", "Maintain baseline"
+)
+
+print(future_table, row.names = FALSE)
+
+write.csv(results_df, "model_comparison.csv", row.names = FALSE)
+write.csv(future_table, "future_12mo_forecast.csv", row.names = FALSE)
+```
+
